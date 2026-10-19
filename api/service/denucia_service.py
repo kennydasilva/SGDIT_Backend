@@ -1,4 +1,5 @@
 from django.utils import timezone
+from django.db import transaction
 from django.db.models import Q
 
 from api.model.user import Utilizador, Cidadao, PT
@@ -250,38 +251,52 @@ class DenunciaService:
         Só o agente que foi designado o pode concluir, e só enquanto o
         acidente estiver com agente (EM_ATENDIMENTO).
         """
-        denuncia = Denuncia.objects.select_related("pt", "denuncia_principal__pt").get(
+        alvo = Denuncia.objects.only("id", "denuncia_principal_id").get(
             id=denuncia_id,
             tipo_infracao=Denuncia.tipoInfracao.ACIDENTE
         )
         # O agente vê também os reportes juntados; concluir um deles
         # conclui o acidente (o principal), não só esse reporte.
-        denuncia = denuncia.denuncia_principal or denuncia
+        principal_id = alvo.denuncia_principal_id or alvo.id
 
-        if not denuncia.pt_id or denuncia.pt.utilizador_id != utilizador.id:
-            raise PermissionError("Só o agente designado pode concluir este acidente")
+        # Linha bloqueada até ao fim: um duplo toque ou uma redesignação ao
+        # mesmo tempo esperam e voltam a ver o estado já actualizado.
+        with transaction.atomic():
+            denuncia = Denuncia.objects.select_for_update().get(id=principal_id)
 
-        if denuncia.estado == Denuncia.Estado.CONCLUIDA:
-            raise ValueError("Este acidente já foi concluído")
+            if not denuncia.pt_id or denuncia.pt.utilizador_id != utilizador.id:
+                raise PermissionError("Só o agente designado pode concluir este acidente")
 
-        if denuncia.estado != Denuncia.Estado.EM_ATENDIMENTO:
-            raise ValueError("Este acidente não está atribuído a um agente")
+            if denuncia.estado == Denuncia.Estado.CONCLUIDA:
+                raise ValueError("Este acidente já foi concluído")
 
-        agora = timezone.now()
-        denuncia.estado = Denuncia.Estado.CONCLUIDA
-        denuncia.decidido_em = agora
-        denuncia.save()
+            if denuncia.estado != Denuncia.Estado.EM_ATENDIMENTO:
+                raise ValueError("Este acidente não está atribuído a um agente")
 
-        NotificacaoService.acidente_concluido(denuncia)
+            agora = timezone.now()
+            denuncia.estado = Denuncia.Estado.CONCLUIDA
+            denuncia.decidido_em = agora
+            denuncia.save()
 
-        # Os outros reportes do mesmo acidente seguem o principal.
-        for rel in denuncia.relacionadas.filter(estado=Denuncia.Estado.EM_ATENDIMENTO):
-            rel.estado = Denuncia.Estado.CONCLUIDA
-            rel.decidido_em = agora
-            rel.save()
-            NotificacaoService.estado_alterado(rel)
+            # Os outros reportes do mesmo acidente seguem o principal.
+            relacionadas = list(
+                denuncia.relacionadas.select_for_update().filter(estado=Denuncia.Estado.EM_ATENDIMENTO)
+            )
+            for rel in relacionadas:
+                rel.estado = Denuncia.Estado.CONCLUIDA
+                rel.decidido_em = agora
+                rel.save()
+
+            # Só se avisa depois de gravado tudo.
+            transaction.on_commit(lambda: DenunciaService._avisar_conclusao(denuncia, relacionadas))
 
         return denuncia
+
+    @staticmethod
+    def _avisar_conclusao(denuncia, relacionadas):
+        NotificacaoService.acidente_concluido(denuncia)
+        for rel in relacionadas:
+            NotificacaoService.estado_alterado(rel)
 
     @staticmethod
     def designar_pt_acidente(denuncia_id, pt_id, admin_id):
@@ -293,39 +308,51 @@ class DenunciaService:
         Só aceita acidentes da jurisdição deste Admin e agentes do seu
         próprio posto (`pt_id` é o id do PT, não do utilizador).
         """
-        denuncia = Denuncia.objects.get(
-            id=denuncia_id,
-            admin_responsavel_id=admin_id,
-            tipo_infracao=Denuncia.tipoInfracao.ACIDENTE
-        )
-
-        if denuncia.estado == Denuncia.Estado.CONCLUIDA:
-            raise ValueError("Este acidente já foi concluído")
-
         try:
             pt = PT.objects.get(id=pt_id, admin_id=admin_id)
         except PT.DoesNotExist:
             raise ValueError("Agente não pertence a este posto")
 
-        denuncia.pt = pt
-        denuncia.estado = Denuncia.Estado.EM_ATENDIMENTO
-        # Primeira designação conta para o tempo de resposta; trocar de
-        # agente depois não o reinicia.
-        denuncia.designado_em = denuncia.designado_em or timezone.now()
-        denuncia.save()
+        # Mesmo bloqueio que em concluir_acidente: se o agente concluir ao
+        # mesmo tempo, esta designação espera e vê o acidente já concluído.
+        with transaction.atomic():
+            denuncia = Denuncia.objects.select_for_update().get(
+                id=denuncia_id,
+                admin_responsavel_id=admin_id,
+                tipo_infracao=Denuncia.tipoInfracao.ACIDENTE
+            )
 
-        NotificacaoService.agente_designado(denuncia)
+            if denuncia.estado == Denuncia.Estado.CONCLUIDA:
+                raise ValueError("Este acidente já foi concluído")
 
-        # Os outros reportes do mesmo acidente seguem o principal - cada
-        # cidadão que reportou sabe que vai um agente a caminho.
-        for rel in denuncia.relacionadas.filter(estado__in=[Denuncia.Estado.ENCAMINHADA, Denuncia.Estado.PENDENTE]):
-            rel.pt = pt
-            rel.estado = Denuncia.Estado.EM_ATENDIMENTO
-            rel.designado_em = rel.designado_em or denuncia.designado_em
-            rel.save()
-            NotificacaoService.estado_alterado(rel)
+            denuncia.pt = pt
+            denuncia.estado = Denuncia.Estado.EM_ATENDIMENTO
+            # Primeira designação conta para o tempo de resposta; trocar de
+            # agente depois não o reinicia.
+            denuncia.designado_em = denuncia.designado_em or timezone.now()
+            denuncia.save()
+
+            # Os outros reportes do mesmo acidente seguem o principal - cada
+            # cidadão que reportou sabe que vai um agente a caminho.
+            relacionadas = list(
+                denuncia.relacionadas.select_for_update()
+                .filter(estado__in=[Denuncia.Estado.ENCAMINHADA, Denuncia.Estado.PENDENTE])
+            )
+            for rel in relacionadas:
+                rel.pt = pt
+                rel.estado = Denuncia.Estado.EM_ATENDIMENTO
+                rel.designado_em = rel.designado_em or denuncia.designado_em
+                rel.save()
+
+            transaction.on_commit(lambda: DenunciaService._avisar_designacao(denuncia, relacionadas))
 
         return denuncia
+
+    @staticmethod
+    def _avisar_designacao(denuncia, relacionadas):
+        NotificacaoService.agente_designado(denuncia)
+        for rel in relacionadas:
+            NotificacaoService.estado_alterado(rel)
 
     @staticmethod  
     def encontrar_utilizador_cidadao(utilizador_id):
