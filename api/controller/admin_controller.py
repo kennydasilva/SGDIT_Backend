@@ -7,6 +7,7 @@ from drf_yasg.utils import swagger_auto_schema
 from drf_yasg import openapi
 from api.serializers.user_serializer import CidadaoResponseSerializer, CriarAdminSerializer, AdminResponseSerializer
 from api.pagination import PaginacaoPadrao
+from api.helper.telefone import validar_telefone
 
 
 class AdminController(APIView):
@@ -51,6 +52,11 @@ class AdminController(APIView):
         posto=request.data.get("posto")
         numero=request.data.get("numero")
 
+        if numero:
+            numero, erro = validar_telefone(numero)
+            if erro:
+                return Response({"error": erro}, status=status.HTTP_400_BAD_REQUEST)
+
         admin=AdminService.criar_admin(
             nome,
             email,
@@ -82,11 +88,18 @@ class AdminController(APIView):
         nome = request.data.get("nome")
         posto=request.data.get("posto")
         admin_id=request.data.get("admin_id")
+        numero=request.data.get("numero")
+
+        if numero:
+            numero, erro = validar_telefone(numero)
+            if erro:
+                return Response({"error": erro}, status=status.HTTP_400_BAD_REQUEST)
+
         admin=AdminService.actualizar_admin(
             admin_id,
             nome,
             posto,
-            request.data.get("numero")
+            numero
         )
 
         return Response(

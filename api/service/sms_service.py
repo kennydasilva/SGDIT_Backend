@@ -1,10 +1,10 @@
 import logging
-import re
 import unicodedata
 
 import requests
 
 from api.service.configuracao_service import ConfiguracaoService
+from api.helper.telefone import validar_telefone
 
 logger = logging.getLogger(__name__)
 
@@ -36,18 +36,8 @@ class SmsService:
         Aceita também o número local de 9 dígitos ("841234567").
         Devolve None se não for um número de telemóvel moçambicano válido.
         """
-        if not numero:
-            return None
-
-        digitos = re.sub(r"\D", "", str(numero))
-
-        if len(digitos) == 9:
-            digitos = "258" + digitos
-
-        if re.fullmatch(r"258[89]\d{8}", digitos):
-            return digitos
-
-        return None
+        valido, _ = validar_telefone(numero)
+        return valido.lstrip("+") if valido else None
 
     @staticmethod
     def _sem_acentos(texto):

@@ -10,6 +10,7 @@ from django.core.cache import cache
 from api.permissions.role_permissions import IsCidadao
 from api.serializers.user_serializer import CidadaoResponseSerializer
 from api.helper.dataConvertion import gerar_codigo_cidadao
+from api.helper.telefone import validar_telefone
 
 RANKING_CACHE_KEY = "cidadao_ranking_top10"
 RANKING_CACHE_TTL = 60
@@ -44,6 +45,11 @@ class RegistarCidadaoController(APIView):
                 {"error": "Nome, email e password são obrigatórios"},
                 status=status.HTTP_400_BAD_REQUEST
             )
+
+        if numero:
+            numero, erro = validar_telefone(numero)
+            if erro:
+                return Response({"error": erro}, status=status.HTTP_400_BAD_REQUEST)
 
         from api.model.user import Utilizador
 
@@ -110,10 +116,16 @@ class CidadaoUserViewSet(ViewSet):
     )
     def update(self, request, pk=None):
 
+        numero = request.data.get("numero")
+        if numero:
+            numero, erro = validar_telefone(numero)
+            if erro:
+                return Response({"error": erro}, status=status.HTTP_400_BAD_REQUEST)
+
         CidadaoService.actualizar_cidadao(
             pk,
             request.data.get("nome"),
-            request.data.get("numero"),
+            numero,
         )
 
         return Response({"message": "PT actualizado"})
